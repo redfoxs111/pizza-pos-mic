@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>พูดสั่งอาหาร</title>
+<style>
+  :root { --red: #c8361c; --ink: #211a16; --mute: #7a6d64; --bg: #faf5ef; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center;
+         gap: 18px; padding: 24px; background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, "Noto Sans Thai", sans-serif; text-align: center; }
+  #mic { width: 132px; height: 132px; border-radius: 50%; border: 0; background: var(--red); color: #fff; font-size: 56px; cursor: pointer;
+         box-shadow: 0 6px 18px rgba(200,54,28,.35); }
+  #mic.on { animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(200,54,28,.45); } 50% { box-shadow: 0 0 0 22px rgba(200,54,28,0); } }
+  #status { font-weight: 600; min-height: 1.5em; }
+  #text { min-height: 3em; max-width: 520px; font-size: 20px; }
+  #text .interim { color: var(--mute); }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
+  button.b { border: 1px solid #d9cfc6; background: #fff; color: var(--ink); border-radius: 10px; padding: 10px 18px; font: inherit; cursor: pointer; }
+  button.b.primary { background: var(--red); border-color: var(--red); color: #fff; }
+  button.b[hidden] { display: none; }
+  small { color: var(--mute); }
+</style>
+</head>
+<body>
+  <!-- หน้าไมค์สำหรับ Pizza POS: เปิดจากปุ่ม "สั่งอาหาร" (window.open) ฟังเสียงภาษาไทย แล้วส่งข้อความกลับหน้าขายผ่าน postMessage
+       ไม่มีข้อมูลร้าน ไม่เก็บอะไร ส่งข้อความกลับไปเฉพาะ origin ของหน้า POS (Apps Script) ที่เปิดหน้านี้เท่านั้น -->
+  <div id="status">กำลังเปิดไมค์...</div>
+  <button id="mic" aria-label="แตะเพื่อพูด">🎤</button>
+  <div id="text"></div>
+  <div class="row">
+    <button class="b primary" id="send" hidden>ส่งรายการ</button>
+    <button class="b" id="again" hidden>พูดใหม่</button>
+    <button class="b" id="cancel">ยกเลิก</button>
+  </div>
+  <small>พูดชื่อเมนู ไซส์ และจำนวน เช่น "ฮาวายใหญ่สองถาด โค้กหนึ่ง"</small>
+
+<script>
+(function () {
+  'use strict';
+  // origin ของหน้า POS ที่ยอมส่งข้อความกลับ: iframe ของ Apps Script (n-xxxx-0lu-script.googleusercontent.com)
+  const ALLOWED = /^https:\/\/n-[a-z0-9]+-[a-z0-9]+-script\.googleusercontent\.com$/;
+  const TEST = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/;   // ทดสอบในเครื่องเท่านั้น
+  const AUTO_SEND_MS = 900;   // ได้ผลสุดท้ายแล้ว รอสักครู่ให้เห็นข้อความ แล้วส่งเอง
+
+  const $ = id => document.getElementById(id);
+  const params = new URLSearchParams(location.hash.slice(1));
+  const target = params.get('o') || '';
+  const okTarget = !!window.opener && (ALLOWED.test(target) || (TEST.test(target) && TEST.test(location.origin)));
+
+  let finalText = '', rec = null, listening = false, sendTimer = null;
+  const status = s => { $('status').textContent = s; };
+
+  function post(msg) {
+    if (!okTarget) return false;
+    try { window.opener.postMessage(Object.assign({ type: 'pos-voice' }, msg), target); return true; } catch (e) { return false; }
+  }
+  function finish(msg) {
+    clearTimeout(sendTimer);
+    try { rec && rec.abort(); } catch (e) {}
+    post(msg);
+    setTimeout(() => window.close(), 50);
+  }
+  function show(interim) {
+    const t = $('text'); t.textContent = finalText;
+    if (interim) { const s = document.createElement('span'); s.className = 'interim'; s.textContent = (finalText ? ' ' : '') + interim; t.appendChild(s); }
+  }
+
+  if (!okTarget) {
+    status('เปิดหน้านี้จากปุ่ม "สั่งอาหาร" ในหน้าขายเท่านั้น');
+    $('mic').disabled = true;
+    return;
+  }
+
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { finish({ error: 'unsupported' }); return; }
+
+  function start() {
+    if (listening) return;
+    clearTimeout(sendTimer);
+    finalText = ''; show('');
+    $('send').hidden = true; $('again').hidden = true;
+    rec = new SR();
+    rec.lang = 'th-TH';
+    rec.interimResults = true;
+    rec.continuous = false;
+    rec.maxAlternatives = 1;
+    rec.onstart = () => { listening = true; $('mic').classList.add('on'); status('กำลังฟัง... พูดได้เลย'); };
+    rec.onresult = e => {
+      let interim = '';
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const r = e.results[i];
+        if (r.isFinal) finalText = (finalText + ' ' + r[0].transcript).trim(); else interim += r[0].transcript;
+      }
+      show(interim);
+    };
+    rec.onerror = e => {
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { finish({ error: 'denied' }); return; }
+      if (e.error === 'no-speech') status('ไม่ได้ยินเสียง แตะไมค์แล้วพูดอีกครั้ง');
+      else if (e.error !== 'aborted') status('ฟังไม่สำเร็จ (' + e.error + ') แตะไมค์เพื่อลองใหม่');
+    };
+    rec.onend = () => {
+      listening = false; $('mic').classList.remove('on');
+      if (finalText) {
+        status('ได้ยินแล้ว กำลังส่ง...');
+        $('send').hidden = false; $('again').hidden = false;
+        sendTimer = setTimeout(() => finish({ text: finalText }), AUTO_SEND_MS);
+      } else if (!/ไม่ได้ยิน|ไม่สำเร็จ/.test($('status').textContent)) status('แตะไมค์เพื่อพูด');
+    };
+    try { rec.start(); } catch (e) { status('แตะไมค์เพื่อพูด'); }
+  }
+
+  $('mic').onclick = () => { if (listening) { try { rec.stop(); } catch (e) {} } else start(); };
+  $('send').onclick = () => finish({ text: finalText });
+  $('again').onclick = start;
+  $('cancel').onclick = () => finish({ cancel: true });
+  window.addEventListener('keydown', e => { if (e.key === 'Escape') finish({ cancel: true }); });
+  start();
+})();
+</script>
+</body>
+</html>
